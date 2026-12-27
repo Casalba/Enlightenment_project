@@ -137,8 +137,9 @@ def load_tsv_dataset(data_dir: str, filename: str, limit: int):
     return df
 
 
-def load_samples(dataset_name: str, data_dir: str, limit: int):
+def load_samples(dataset_name: str, data_dir: str, limit: int, prompt_style: str = "en"):
     """Return list of dicts: {images: [PIL.Image], prompt: str, answer: str, task_type: str}."""
+    data_dir = os.path.expanduser(data_dir)
     samples = []
     if dataset_name in ("mmbench", "ai2d", "realworldqa"):
         fname = {
@@ -157,7 +158,10 @@ def load_samples(dataset_name: str, data_dir: str, limit: int):
                     choices.append(f"{ch}. {v}")
             if choices:
                 body = f"{q}\n{hint}\n" + "\n".join(choices) if hint else f"{q}\n" + "\n".join(choices)
-                prompt = f"{body}\nAnswer with the option's letter from the given choices directly."
+                if prompt_style == "official":
+                    prompt = f"{body}\n请直接回答选项字母（A/B/C/D）："
+                else:
+                    prompt = f"{body}\nAnswer with the option's letter from the given choices directly."
                 task_type = "mcq"
             else:
                 prompt = f"{q}\nAnswer concisely."
@@ -203,7 +207,10 @@ def load_samples(dataset_name: str, data_dir: str, limit: int):
             opts = ast.literal_eval(raw_opts) if isinstance(raw_opts, str) else list(raw_opts)
             letters = [chr(ord("A") + i) for i in range(len(opts))]
             choices_str = "\n".join(f"{l}. {o}" for l, o in zip(letters, opts))
-            prompt = f"{item['question']}\n{choices_str}\nAnswer with the option's letter directly."
+            if prompt_style == "official":
+                prompt = f"{item['question']}\n{choices_str}\n请直接回答选项字母："
+            else:
+                prompt = f"{item['question']}\n{choices_str}\nAnswer with the option's letter directly."
             samples.append({
                 "images": imgs,
                 "prompt": prompt,
@@ -216,12 +223,23 @@ def load_samples(dataset_name: str, data_dir: str, limit: int):
     return samples
 
 
-def extract_prediction(resp: str, task_type: str, is_reasoning_model: bool) -> str:
+def extract_prediction(
+    resp: str,
+    task_type: str,
+    is_reasoning_model: bool,
+    parse_style: str = "regex",
+) -> str:
     text = resp.strip()
     if is_reasoning_model and "</think>" in text:
         text = text.split("</think>")[-1].strip()
 
     if task_type == "mcq":
+        if parse_style == "official" and not is_reasoning_model:
+            up = text.upper()
+            for ch in ("A", "B", "C", "D"):
+                if ch in up:
+                    return ch
+            return ""
         matches = re.findall(r"\b([A-J])\b", text.upper())
         if not matches:
             matches = re.findall(r"([A-D])", text.upper())
@@ -251,10 +269,21 @@ def is_correct(pred: str, gold: str, task_type: str) -> bool:
     return p == g or g in p
 
 
-def evaluate_once(model, processor, samples, dataset_name: str, is_reasoning_model: bool, label: str):
+def evaluate_once(
+    model,
+    processor,
+    samples,
+    dataset_name: str,
+    is_reasoning_model: bool,
+    label: str,
+    parse_style: str = "regex",
+):
     t0 = time.time()
     correct = 0
+    alt_style = "official" if parse_style == "regex" else "regex"
+    alt_correct = 0
     total = len(samples)
+    records = []
 
     for idx, s in enumerate(samples, 1):
         content = [{"type": "image", "image": im} for im in s["images"]]
@@ -278,9 +307,22 @@ def evaluate_once(model, processor, samples, dataset_name: str, is_reasoning_mod
 
         gen_ids = out_ids[:, inputs["input_ids"].shape[1]:]
         resp = processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
-        pred = extract_prediction(resp, s["task_type"], is_reasoning_model)
-        if is_correct(pred, s["answer"], s["task_type"]):
+        pred = extract_prediction(resp, s["task_type"], is_reasoning_model, parse_style=parse_style)
+        ok = is_correct(pred, s["answer"], s["task_type"])
+        if ok:
             correct += 1
+
+        alt_pred = extract_prediction(resp, s["task_type"], is_reasoning_model, parse_style=alt_style)
+        if is_correct(alt_pred, s["answer"], s["task_type"]):
+            alt_correct += 1
+
+        records.append({
+            "idx": idx,
+            "gold": s["answer"],
+            "pred": pred,
+            "ok": ok,
+            "resp": resp.strip(),
+        })
 
         if idx % 20 == 0 or idx == total:
             elapsed = time.time() - t0
@@ -293,7 +335,15 @@ def evaluate_once(model, processor, samples, dataset_name: str, is_reasoning_mod
             )
 
     acc = correct / max(total, 1) * 100.0
-    return {"correct": correct, "total": total, "acc": round(acc, 2), "sec": round(time.time() - t0, 1)}
+    alt_acc = alt_correct / max(total, 1) * 100.0
+    return {
+        "correct": correct,
+        "total": total,
+        "acc": round(acc, 2),
+        f"acc_{alt_style}": round(alt_acc, 2),
+        "sec": round(time.time() - t0, 1),
+        "records": records,
+    }
 
 
 def main():
@@ -303,35 +353,96 @@ def main():
     parser.add_argument("--data_dir", default=os.environ.get("LMUData", os.path.expanduser("~/LMUData")))
     parser.add_argument("--num_samples", type=int, default=-1, help="-1 uses Table 11 defaults; 0 uses all samples")
     parser.add_argument("--gamma", type=float, default=0.5, help="Enlightenment residual scaling factor")
+    parser.add_argument("--prompt_style", choices=["en", "official"], default="en", help="Prompt template style ('official' matches demo_vlm/run.py)")
+    parser.add_argument("--parse_style", choices=["auto", "regex", "official"], default="auto", help="Answer extraction style ('auto' follows prompt_style)")
+    parser.add_argument("--show_diffs", type=int, default=15, help="Print up to N samples where Base and Enl predictions differ")
     parser.add_argument("--device", default="cuda:0", help="Target device (use CUDA_VISIBLE_DEVICES=1 with cuda:0)")
     parser.add_argument("--out_dir", default="results")
     args = parser.parse_args()
 
+    parse_style = ("official" if args.prompt_style == "official" else "regex") if args.parse_style == "auto" else args.parse_style
     model_id = MODEL_ALIASES.get(args.model.lower(), args.model)
     is_reasoning = "mimo" in model_id.lower()
 
     model, processor = load_vlm(model_id, args.device)
-    summary = {"model": model_id, "gamma": args.gamma, "timestamp": datetime.now().isoformat(), "datasets": {}}
+    summary = {
+        "model": model_id,
+        "gamma": args.gamma,
+        "prompt_style": args.prompt_style,
+        "parse_style": parse_style,
+        "timestamp": datetime.now().isoformat(),
+        "datasets": {},
+    }
 
     for ds_name in args.datasets:
         limit = DEFAULT_TABLE11_SAMPLES[ds_name] if args.num_samples < 0 else args.num_samples
-        print(f"\n=== Dataset: {ds_name} (limit={limit or 'all'}) ===")
-        samples = load_samples(ds_name, args.data_dir, limit)
+        print(f"\n=== Dataset: {ds_name} (limit={limit or 'all'}, prompt={args.prompt_style}, parse={parse_style}) ===")
+        samples = load_samples(ds_name, args.data_dir, limit, prompt_style=args.prompt_style)
         print(f"[data] Loaded {len(samples)} samples.")
 
-        base_res = evaluate_once(model, processor, samples, ds_name, is_reasoning, label="Base")
+        base_res = evaluate_once(
+            model, processor, samples, ds_name, is_reasoning, label="Base", parse_style=parse_style
+        )
 
         handles = attach_enlightenment_hooks(model, gamma=args.gamma)
         try:
-            enl_res = evaluate_once(model, processor, samples, ds_name, is_reasoning, label=f"Enl(g={args.gamma})")
+            enl_res = evaluate_once(
+                model, processor, samples, ds_name, is_reasoning, label=f"Enl(g={args.gamma})", parse_style=parse_style
+            )
         finally:
             remove_hooks(handles)
 
+        base_recs = base_res.pop("records")
+        enl_recs = enl_res.pop("records")
+        diffs = []
+        flip_w2r = 0
+        flip_r2w = 0
+        for b, e in zip(base_recs, enl_recs):
+            if b["pred"] != e["pred"] or b["ok"] != e["ok"]:
+                if (not b["ok"]) and e["ok"]:
+                    flip_w2r += 1
+                    tag = "W->R"
+                elif b["ok"] and (not e["ok"]):
+                    flip_r2w += 1
+                    tag = "R->W"
+                else:
+                    tag = "W->W"
+                diffs.append({
+                    "idx": b["idx"],
+                    "tag": tag,
+                    "gold": b["gold"],
+                    "base_pred": b["pred"],
+                    "enl_pred": e["pred"],
+                    "base_resp": b["resp"],
+                    "enl_resp": e["resp"],
+                })
+
+        print(f"  [Diff | {ds_name}] total_diff={len(diffs)} | W->R={flip_w2r} | R->W={flip_r2w}")
+        for d in diffs[: args.show_diffs]:
+            print(
+                f"    #{d['idx']:>4d} [{d['tag']}] gold={d['gold']} | "
+                f"base={d['base_pred']} ({d['base_resp']!r}) -> enl={d['enl_pred']} ({d['enl_resp']!r})"
+            )
+
         delta = round(enl_res["acc"] - base_res["acc"], 2)
-        summary["datasets"][ds_name] = {"base": base_res, "enlightenment": enl_res, "delta": delta}
+        alt_style = "official" if parse_style == "regex" else "regex"
+        alt_key = f"acc_{alt_style}"
+        print(
+            f"  [Alt parse={alt_style} | {ds_name}] "
+            f"Base={base_res[alt_key]:.2f}% -> Enl={enl_res[alt_key]:.2f}% "
+            f"(Delta={enl_res[alt_key] - base_res[alt_key]:+.2f})"
+        )
+        summary["datasets"][ds_name] = {
+            "base": base_res,
+            "enlightenment": enl_res,
+            "delta": delta,
+            "flip_w2r": flip_w2r,
+            "flip_r2w": flip_r2w,
+            "diffs": diffs,
+        }
 
     print("\n================ Table 11 Summary ================")
-    print(f"Model: {model_id} | gamma={args.gamma}")
+    print(f"Model: {model_id} | gamma={args.gamma} | prompt={args.prompt_style} | parse={parse_style}")
     print(f"{'Dataset':<14} {'Samples':>8} {'Base (%)':>10} {'Enl (%)':>10} {'Delta':>8}")
     for ds_name, r in summary["datasets"].items():
         print(

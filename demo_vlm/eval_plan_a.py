@@ -235,6 +235,36 @@ def decode_b64_image(b64_str: str) -> Image.Image:
     return Image.open(io.BytesIO(base64.b64decode(str(b64_str)))).convert("RGB")
 
 
+def build_tsv_image_map(df: pd.DataFrame) -> dict:
+    img_map = {}
+    if "index" in df.columns and "image" in df.columns:
+        for idx_val, img_val in zip(df["index"], df["image"]):
+            if pd.notna(idx_val) and pd.notna(img_val):
+                s_img = str(img_val).strip()
+                if len(s_img) > 64:
+                    k = (
+                        str(int(idx_val))
+                        if isinstance(idx_val, (int, float)) and float(idx_val).is_integer()
+                        else str(idx_val).strip()
+                    )
+                    img_map[k] = s_img
+    return img_map
+
+
+def resolve_row_b64(img_val, img_map: dict) -> str:
+    s = str(img_val).strip()
+    if len(s) <= 64:
+        if s in img_map:
+            return img_map[s]
+        try:
+            k = str(int(float(s)))
+            if k in img_map:
+                return img_map[k]
+        except ValueError:
+            pass
+    return s
+
+
 def load_samples(
     dataset_name: str,
     data_dir: str,
@@ -257,6 +287,7 @@ def load_samples(
         raise FileNotFoundError(f"Missing {path}. Set LMUData or pass --data_dir.")
 
     df = pd.read_csv(path, sep="\t")
+    img_map = build_tsv_image_map(df)
     if dataset_name == "mmbench" and mmbench_unique and "index" in df.columns:
         df = df[df["index"] < 1_000_000]
     if limit and limit > 0:
@@ -270,7 +301,7 @@ def load_samples(
 
         if dataset_name == "mme":
             samples.append({
-                "images": [decode_b64_image(row["image"])],
+                "images": [decode_b64_image(resolve_row_b64(row["image"], img_map))],
                 "prompt": q,
                 "answer": str(row.get("answer", "")).strip().lower(),
                 "task_type": "yesno",
@@ -298,7 +329,7 @@ def load_samples(
             task_type = "free"
 
         samples.append({
-            "images": [decode_b64_image(row["image"])],
+            "images": [decode_b64_image(resolve_row_b64(row["image"], img_map))],
             "prompt": prompt,
             "answer": str(row.get("answer", "")).strip(),
             "task_type": task_type,

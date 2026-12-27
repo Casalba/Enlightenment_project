@@ -125,6 +125,37 @@ def decode_b64_image(b64_str: str) -> Image.Image:
     return Image.open(io.BytesIO(base64.b64decode(str(b64_str)))).convert("RGB")
 
 
+def build_tsv_image_map(df: pd.DataFrame) -> dict:
+    """Resolve VLMEvalKit TSV deduplicated image references (where image col holds another row's index)."""
+    img_map = {}
+    if "index" in df.columns and "image" in df.columns:
+        for idx_val, img_val in zip(df["index"], df["image"]):
+            if pd.notna(idx_val) and pd.notna(img_val):
+                s_img = str(img_val).strip()
+                if len(s_img) > 64:
+                    k = (
+                        str(int(idx_val))
+                        if isinstance(idx_val, (int, float)) and float(idx_val).is_integer()
+                        else str(idx_val).strip()
+                    )
+                    img_map[k] = s_img
+    return img_map
+
+
+def resolve_row_b64(img_val, img_map: dict) -> str:
+    s = str(img_val).strip()
+    if len(s) <= 64:
+        if s in img_map:
+            return img_map[s]
+        try:
+            k = str(int(float(s)))
+            if k in img_map:
+                return img_map[k]
+        except ValueError:
+            pass
+    return s
+
+
 def load_tsv_dataset(data_dir: str, filename: str, limit: int):
     path = os.path.join(data_dir, filename)
     if not os.path.exists(path):
@@ -132,9 +163,10 @@ def load_tsv_dataset(data_dir: str, filename: str, limit: int):
             f"Missing {path}. Download it into LMUData first or pass --data_dir."
         )
     df = pd.read_csv(path, sep="\t")
+    img_map = build_tsv_image_map(df)
     if limit and limit > 0:
         df = df.head(limit)
-    return df
+    return df, img_map
 
 
 def load_samples(dataset_name: str, data_dir: str, limit: int, prompt_style: str = "en"):
@@ -147,7 +179,7 @@ def load_samples(dataset_name: str, data_dir: str, limit: int, prompt_style: str
             "ai2d": "AI2D_TEST.tsv",
             "realworldqa": "RealWorldQA.tsv",
         }[dataset_name]
-        df = load_tsv_dataset(data_dir, fname, limit)
+        df, img_map = load_tsv_dataset(data_dir, fname, limit)
         for _, row in df.iterrows():
             q = str(row.get("question", ""))
             hint = str(row.get("hint", "")) if pd.notna(row.get("hint")) else ""
@@ -167,18 +199,18 @@ def load_samples(dataset_name: str, data_dir: str, limit: int, prompt_style: str
                 prompt = f"{q}\nAnswer concisely."
                 task_type = "free"
             samples.append({
-                "images": [decode_b64_image(row["image"])],
+                "images": [decode_b64_image(resolve_row_b64(row["image"], img_map))],
                 "prompt": prompt,
                 "answer": str(row.get("answer", "")).strip(),
                 "task_type": task_type,
             })
 
     elif dataset_name == "mme":
-        df = load_tsv_dataset(data_dir, "MME.tsv", limit)
+        df, img_map = load_tsv_dataset(data_dir, "MME.tsv", limit)
         for _, row in df.iterrows():
             q = str(row.get("question", ""))
             samples.append({
-                "images": [decode_b64_image(row["image"])],
+                "images": [decode_b64_image(resolve_row_b64(row["image"], img_map))],
                 "prompt": q,
                 "answer": str(row.get("answer", "")).strip().lower(),
                 "task_type": "yesno",

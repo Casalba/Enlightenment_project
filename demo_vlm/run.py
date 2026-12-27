@@ -27,7 +27,7 @@ print("Loading Qwen2-VL-7B-Instruct ...")
 model = Qwen2VLForConditionalGeneration.from_pretrained(
     "Qwen/Qwen2-VL-7B-Instruct",
     torch_dtype=torch.bfloat16,
-    device_map="cuda:5",
+    device_map="auto",
     attn_implementation="eager",
     trust_remote_code=True,
 )
